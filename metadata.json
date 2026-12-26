@@ -1,0 +1,6 @@
+{
+  "name": "GolpoSetu",
+  "description": "A warm, distraction-free Bengali Upponnash (উপন্যাস) reading app featuring curated Bangla novels, four reading themes, Bengali serif/sans typography, highlights, notes, offline downloads, and smart reading tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">GolpoSetu</string>
+    <string name="app_name_bn">গল্পসেতু</string>
+    <string name="tagline">বাংলা উপন্যাসের উষ্ণ আঙিনা</string>
+    <string name="search_hint">উপন্যাস, লেখক, চরিত্র বা ট্যাগ খুঁজুন…</string>
+    <string name="continue_reading">পড়া চালিয়ে যান</string>
+    <string name="nav_home">হোম</string>
+    <string name="nav_explore">অন্বেষণ</string>
+    <string name="nav_library">লাইব্রেরি</string>
+    <string name="nav_community">আড্ডা</string>
+    <string name="shelf_trending">এই সপ্তাহের জনপ্রিয়</string>
+    <string name="shelf_editors_pick">সম্পাদকের পছন্দ</string>
+    <string name="shelf_because_you_read">আপনার পছন্দের সাথে মিল</string>
+    <string name="shelf_completed">সমাপ্ত ধারাবাহিক</string>
+    <string name="shelf_new_chapters">নতুন অধ্যায়</string>
+    <string name="cd_back">পেছনে যান</string>
+    <string name="cd_search">খুঁজুন</string>
+    <string name="cd_bookmark">বুকমার্ক করুন</string>
+    <string name="cd_download">অফলাইনে সংরক্ষণ করুন</string>
+    <string name="cd_novel_cover">উপন্যাসের প্রচ্ছদ</string>
+    <string name="cd_reader_settings">পাঠের সেটিংস</string>
+    <string name="cd_toc">সূচিপত্র</string>
+    <string name="cd_tts">অডিও পাঠ</string>
+    <string name="cd_profile">পাঠকের প্রোফাইল</string>
+</resources>
