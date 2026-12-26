@@ -2,6 +2,8 @@ package com.example.audio
 
 import android.content.Context
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -21,6 +23,7 @@ data class BengaliVoiceOption(
 data class TtsUiState(
     val isReady: Boolean = false,
     val isSpeaking: Boolean = false,
+    val isPaused: Boolean = false,
     val hasBengaliVoice: Boolean = false,
     val activeVoiceLabel: String = "বাংলা কণ্ঠ",
     val speakingParagraphIndex: Int = -1,
@@ -28,18 +31,17 @@ data class TtsUiState(
 )
 
 /**
- * Natural Bengali Text-to-Speech controller:
- * - Automatically picks the highest-quality Bengali voice (prefers bn-BD, then bn-IN, neural/network high quality)
- * - Chunks passages at Bengali danda (।), ?, !, and paragraph breaks with realistic breathing pauses
- * - Highlights the currently spoken paragraph inside the Reader
+ * Offline Android Bengali Text-to-Speech controller with pause/resume and continuous
+ * chapter-completion callback so the entire novel plays end-to-end when selected.
  */
 class BengaliTtsManager(
     context: Context,
     private val initialVoiceId: String = "",
     private val initialRate: Float = 0.92f,
-    private val initialPitch: Float = 1.06f,
+    private val initialPitch: Float = 1.04f,
 ) {
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var engine: TextToSpeech? = null
     private var rawVoices: List<Voice> = emptyList()
 
@@ -49,6 +51,11 @@ class BengaliTtsManager(
     private var currentRate = initialRate
     private var currentPitch = initialPitch
     private var preferredVoiceId = initialVoiceId
+
+    private var cachedParagraphs: List<String> = emptyList()
+    private var lastParagraphIndex: Int = 0
+    private var onChapterCompleteCallback: (() -> Unit)? = null
+    private var manuallyStopped: Boolean = false
 
     init {
         engine = TextToSpeech(appContext) { status ->
@@ -121,18 +128,35 @@ class BengaliTtsManager(
                     val idx = utteranceId?.substringAfter("p_")
                         ?.substringBefore("_")
                         ?.toIntOrNull() ?: return
-                    _state.value = _state.value.copy(isSpeaking = true, speakingParagraphIndex = idx)
+                    lastParagraphIndex = idx
+                    _state.value = _state.value.copy(
+                        isSpeaking = true,
+                        isPaused = false,
+                        speakingParagraphIndex = idx,
+                    )
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    if (utteranceId == "end_chapter") {
-                        _state.value = _state.value.copy(isSpeaking = false, speakingParagraphIndex = -1)
+                    if (utteranceId == "end_chapter" && !manuallyStopped) {
+                        _state.value = _state.value.copy(
+                            isSpeaking = false,
+                            isPaused = false,
+                            speakingParagraphIndex = -1,
+                        )
+                        val cb = onChapterCompleteCallback
+                        if (cb != null) {
+                            mainHandler.post { cb() }
+                        }
                     }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    _state.value = _state.value.copy(isSpeaking = false, speakingParagraphIndex = -1)
+                    _state.value = _state.value.copy(
+                        isSpeaking = false,
+                        isPaused = false,
+                        speakingParagraphIndex = -1,
+                    )
                 }
             },
         )
@@ -143,6 +167,7 @@ class BengaliTtsManager(
         _state.value = TtsUiState(
             isReady = true,
             isSpeaking = false,
+            isPaused = false,
             hasBengaliVoice = hasBn,
             activeVoiceLabel = label,
             speakingParagraphIndex = -1,
@@ -166,22 +191,31 @@ class BengaliTtsManager(
         }
     }
 
-    fun speakParagraphs(paragraphs: List<String>, startIndex: Int = 0) {
+    fun speakParagraphs(
+        paragraphs: List<String>,
+        startIndex: Int = 0,
+        onChapterCompleted: () -> Unit = {},
+    ) {
         val tts = engine ?: return
         if (!_state.value.isReady || paragraphs.isEmpty()) return
 
+        manuallyStopped = true
         tts.stop()
+        manuallyStopped = false
+
+        cachedParagraphs = paragraphs
+        onChapterCompleteCallback = onChapterCompleted
         tts.setSpeechRate(currentRate)
         tts.setPitch(currentPitch)
 
         val safeStart = startIndex.coerceIn(0, paragraphs.lastIndex)
+        lastParagraphIndex = safeStart
         var queuedAny = false
 
         for (pIdx in safeStart until paragraphs.size) {
             val rawPara = paragraphs[pIdx].trim()
             if (rawPara.isEmpty()) continue
 
-            // Split on Bengali danda (।), question/exclamation marks for realistic intonation & pauses
             val sentences = rawPara
                 .split(Regex("(?<=[।?!])\\s+"))
                 .map { it.trim() }
@@ -194,25 +228,55 @@ class BengaliTtsManager(
                 }
                 tts.speak(sentence, mode, params, "p_${pIdx}_s_${sIdx}")
                 queuedAny = true
-                // Subtle natural breathing pause between Bengali sentences
-                tts.playSilentUtterance(240L, TextToSpeech.QUEUE_ADD, "pause_${pIdx}_${sIdx}")
+                tts.playSilentUtterance(220L, TextToSpeech.QUEUE_ADD, "pause_${pIdx}_${sIdx}")
             }
-            // Slightly longer pause between paragraphs
-            tts.playSilentUtterance(420L, TextToSpeech.QUEUE_ADD, "para_pause_${pIdx}")
+            tts.playSilentUtterance(400L, TextToSpeech.QUEUE_ADD, "para_pause_${pIdx}")
         }
 
         if (queuedAny) {
             tts.playSilentUtterance(120L, TextToSpeech.QUEUE_ADD, "end_chapter")
-            _state.value = _state.value.copy(isSpeaking = true, speakingParagraphIndex = safeStart)
+            _state.value = _state.value.copy(
+                isSpeaking = true,
+                isPaused = false,
+                speakingParagraphIndex = safeStart,
+            )
+        } else {
+            mainHandler.post { onChapterCompleted() }
         }
     }
 
-    fun stop() {
+    fun pause() {
+        if (!_state.value.isSpeaking) return
+        manuallyStopped = true
         engine?.stop()
-        _state.value = _state.value.copy(isSpeaking = false, speakingParagraphIndex = -1)
+        _state.value = _state.value.copy(
+            isSpeaking = true,
+            isPaused = true,
+            speakingParagraphIndex = lastParagraphIndex,
+        )
+    }
+
+    fun resume() {
+        if (!_state.value.isPaused) return
+        val cb = onChapterCompleteCallback ?: {}
+        speakParagraphs(cachedParagraphs, lastParagraphIndex, cb)
+    }
+
+    fun stop() {
+        manuallyStopped = true
+        onChapterCompleteCallback = null
+        engine?.stop()
+        _state.value = _state.value.copy(
+            isSpeaking = false,
+            isPaused = false,
+            speakingParagraphIndex = -1,
+        )
     }
 
     fun release() {
+        manuallyStopped = true
+        onChapterCompleteCallback = null
+        mainHandler.removeCallbacksAndMessages(null)
         runCatching {
             engine?.stop()
             engine?.shutdown()

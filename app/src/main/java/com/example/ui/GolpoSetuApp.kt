@@ -158,9 +158,9 @@ fun GolpoSetuApp(
                         sfx?.play(SfxType.TAP)
                         viewModel.toggleChapterDownload(cid, currentlyDl)
                     },
-                    onLoadFullNovel = { nid, title ->
+                    onLoadFullNovel = { nid, title, authorName ->
                         sfx?.play(SfxType.TAP)
-                        viewModel.syncWholeNovel(nid, title)
+                        viewModel.syncWholeNovel(nid, title, authorName)
                     },
                 )
             }

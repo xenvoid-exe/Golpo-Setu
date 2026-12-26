@@ -1,7 +1,9 @@
 package com.example.data.repository
 
+import android.content.Context
 import com.example.data.local.AuthorEntity
 import com.example.data.local.BookmarkEntity
+import com.example.data.local.BundledClassicsLoader
 import com.example.data.local.CategoryEntity
 import com.example.data.local.ChapterEntity
 import com.example.data.local.ClassicSeedData
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.Flow
 class GolpoSetuRepository(
     private val dao: GolpoSetuDao,
     private val preferences: ReaderPreferences,
+    private val appContext: Context? = null,
 ) {
     val categories: Flow<List<CategoryEntity>> = dao.observeCategories()
     val authors: Flow<List<AuthorEntity>> = dao.observeAuthors()
@@ -76,10 +79,18 @@ class GolpoSetuRepository(
             dao.insertChapters(ExtendedSeedData.extraChapters.filter { it.novelId == 201 })
             dao.updateNovelStats(201, 6, 1480)
         }
+        // Always ensure bundled verified FULL public-domain classics (Devdas, Shesher Kobita, Kapalkundala) are loaded offline
+        appContext?.let { ctx ->
+            BundledClassicsLoader.importMissingOrIncomplete(ctx, dao)
+        }
     }
 
-    suspend fun syncWholeNovelChapters(novelId: Int, novelTitleBn: String): Result<Int> {
-        val fetched = WikisourceClient.fetchWholeNovelChapters(novelTitleBn)
+    suspend fun syncWholeNovelChapters(
+        novelId: Int,
+        novelTitleBn: String,
+        authorNameBn: String = "",
+    ): Result<Int> {
+        val fetched = WikisourceClient.fetchWholeNovelChapters(novelTitleBn, authorNameBn)
         return fetched.map { list ->
             val entities = list.map { ch ->
                 ChapterEntity(

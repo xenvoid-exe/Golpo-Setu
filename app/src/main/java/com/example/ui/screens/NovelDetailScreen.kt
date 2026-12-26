@@ -101,7 +101,7 @@ fun NovelDetailScreen(
     onToggleFollowAuthor: (AuthorEntity) -> Unit,
     onToggleNovelDownload: (Int, Boolean) -> Unit,
     onToggleChapterDownload: (Int, Boolean) -> Unit,
-    onLoadFullNovel: (Int, String) -> Unit,
+    onLoadFullNovel: (Int, String, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
@@ -125,8 +125,15 @@ fun NovelDetailScreen(
     // Automatically fetch the complete multi-chapter book once when opening a public-domain classic with short excerpts
     LaunchedEffect(novel.id) {
         if (isPublicDomainClassic && chapters.size <= 2 && fullBookSyncState.syncingNovelId == null) {
-            onLoadFullNovel(novel.id, novel.titleBn)
+            onLoadFullNovel(novel.id, novel.titleBn, author?.nameBn.orEmpty())
         }
+    }
+
+    val recommendations = remember(state.novels, novel.id) {
+        state.novels
+            .filter { it.id != novel.id && (it.categoryId == novel.categoryId || it.moodId == novel.moodId || it.authorId == novel.authorId) }
+            .sortedByDescending { (if (it.authorId == novel.authorId) 200000 else 0) + (if (it.categoryId == novel.categoryId) 100000 else 0) + it.readsCount }
+            .take(8)
     }
 
     var showShelfPicker by remember { mutableStateOf(false) }
@@ -220,8 +227,13 @@ fun NovelDetailScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 StatusBadge(
-                                    text = if (novel.isCompleted) "সমাপ্ত" else "চলমান",
-                                    isPositive = novel.isCompleted,
+                                    text = when {
+                                        isPublicDomainClassic && chapters.size >= 5 -> "সম্পূর্ণ মূল পাঠ"
+                                        novel.id == 201 -> "অনুপ্রাণিত সংকলন"
+                                        novel.isCompleted -> "সমাপ্ত"
+                                        else -> "চলমান"
+                                    },
+                                    isPositive = novel.isCompleted || (isPublicDomainClassic && chapters.size >= 5),
                                 )
                                 if (category != null) {
                                     Surface(
@@ -423,7 +435,7 @@ fun NovelDetailScreen(
                             }
                             if (!isSyncingThisNovel) {
                                 Button(
-                                    onClick = { onLoadFullNovel(novel.id, novel.titleBn) },
+                                    onClick = { onLoadFullNovel(novel.id, novel.titleBn, author?.nameBn.orEmpty()) },
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("load_full_novel_button"),
                                     shape = RoundedCornerShape(14.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = OrangeDeep),
@@ -474,6 +486,48 @@ fun NovelDetailScreen(
                     onToggleDownload = { onToggleChapterDownload(chapter.id, chapter.isDownloaded) },
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
+            }
+
+            // Recommendations ("Because you viewed this novel")
+            if (recommendations.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "এর মতো আরও উপন্যাস",
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            items(recommendations, key = { "rec_${it.id}" }) { rec ->
+                                Column(
+                                    modifier = Modifier
+                                        .width(126.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onReadChapter(rec.id, state.chaptersByNovelId[rec.id].orEmpty().minByOrNull { c -> c.chapterNumber }?.id ?: return@clickable) },
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    BookCover(novel = rec, modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp)
+                                    Text(
+                                        text = rec.titleBn,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = state.authorsById[rec.authorId]?.nameBn.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Recent Comments Preview (with Spoiler Masking)
@@ -541,7 +595,7 @@ fun NovelDetailScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (progress != null) "অধ্যায় ${targetChapter.chapterNumber.toBanglaDigits()} থেকে পড়ুন"
-                            else "পড়া শুরু করুন",
+                            else "অধ্যায় ১ থেকে শুরু করুন",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                         )
                     }

@@ -205,11 +205,11 @@ class GolpoSetuViewModel(
         _webImportState.value = _webImportState.value.copy(message = null, error = null)
     }
 
-    fun syncWholeNovel(novelId: Int, novelTitleBn: String) {
+    fun syncWholeNovel(novelId: Int, novelTitleBn: String, authorNameBn: String = "") {
         if (_fullBookSyncState.value.syncingNovelId == novelId) return
         viewModelScope.launch {
             _fullBookSyncState.value = FullBookSyncUiState(syncingNovelId = novelId)
-            repository.syncWholeNovelChapters(novelId, novelTitleBn)
+            repository.syncWholeNovelChapters(novelId, novelTitleBn, authorNameBn)
                 .onSuccess { count ->
                     _fullBookSyncState.value = FullBookSyncUiState(
                         syncingNovelId = null,

@@ -6,9 +6,13 @@ import android.media.AudioTrack
 import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.generationConfig
@@ -17,7 +21,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,8 +34,15 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "GeminiTtsNarrator"
-private const val GEMINI_TTS_MODEL = "gemini-3.1-flash-tts-preview"
 private const val DEFAULT_SAMPLE_RATE = 24000
+private const val MAX_CHUNK_CHARS = 950
+
+// Primary -> lite -> legacy preview failover chain for Gemini TTS via Firebase AI Logic.
+private val TTS_MODELS_EXTENDED = listOf(
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
+)
 
 enum class GeminiVoicePreset(
     val id: String,
@@ -42,7 +57,7 @@ enum class GeminiVoicePreset(
         apiVoiceName = "Enzo",
         fallbackApiVoice = "Charon",
         labelBn = "Enzo — স্টুডিও বর্ণনাকারী",
-        descriptionBn = "স্বাভাবিক, উষ্ণ ও স্পষ্ট গল্পপাঠ (Gemini AI Studio)",
+        descriptionBn = "স্পষ্ট, উষ্ণ ও স্বাভাবিক গল্পপাঠ (Gemini 3.8 TTS)",
     ),
     FINN_STYLE(
         id = "gemini_finn",
@@ -63,14 +78,14 @@ enum class GeminiVoicePreset(
         apiVoiceName = "Fenrir",
         fallbackApiVoice = "Charon",
         labelBn = "Fenrir — উষ্ণ ও প্রাঞ্জল",
-        descriptionBn = "গভীর অথচ স্পষ্ট ও স্বাভাবিক গল্প বলা",
+        descriptionBn = "স্বাভাবিক ও আবেগঘন বাংলা গল্প বলার কণ্ঠ",
     ),
     AOEDE(
         id = "gemini_aoede",
         apiVoiceName = "Aoede",
         fallbackApiVoice = "Kore",
         labelBn = "Aoede — কোমল সাহিত্যিক",
-        descriptionBn = "আবেগঘন ও রোমান্টিক উপন্যাসের জন্য মিষ্টি কণ্ঠ",
+        descriptionBn = "রোমান্টিক ও কবিতাময় গদ্যের জন্য মধুর কণ্ঠ",
     ),
     KORE(
         id = "gemini_kore",
@@ -78,6 +93,13 @@ enum class GeminiVoicePreset(
         fallbackApiVoice = "Aoede",
         labelBn = "Kore — স্নিগ্ধ ও পরিষ্কার",
         descriptionBn = "দীর্ঘ পাঠের জন্য আরামদায়ক স্পষ্ট বাংলা উচ্চারণ",
+    ),
+    ZEPHYR(
+        id = "gemini_zephyr",
+        apiVoiceName = "Zephyr",
+        fallbackApiVoice = "Aoede",
+        labelBn = "Zephyr — হালকা ও প্রাণবন্ত",
+        descriptionBn = "ছোট উপন্যাস ও হালকা গল্পের জন্য মিষ্টি কণ্ঠ",
     ),
     DEVICE_OFFLINE(
         id = "device_offline",
@@ -98,23 +120,36 @@ enum class GeminiVoicePreset(
 data class GeminiTtsState(
     val isLoading: Boolean = false,
     val isSpeaking: Boolean = false,
+    val isPaused: Boolean = false,
     val speakingParagraphIndex: Int = -1,
     val activeVoice: GeminiVoicePreset = GeminiVoicePreset.ENZO,
+    val activeModelUsed: String = "",
+    val activeVoiceNameUsed: String = "",
     val error: String? = null,
-    val usingFallback: Boolean = false,
 )
 
 /**
- * Generates realistic, expressive Bengali audiobook narration using Firebase AI Logic
- * (`gemini-3.1-flash-tts-preview`) via App Check with no client-side API key.
- * Automatically handles both raw 24kHz PCM16 and WAV inline audio payloads.
+ * Generates expressive Bengali audiobook narration using Firebase AI Logic
+ * (`GenerativeBackend.googleAI()`) with model failover (`gemini-3.8-flash-tts` ->
+ * `gemini-3.8-flash-lite-tts` -> `gemini-3.1-flash-tts-preview`), next-chunk prefetching,
+ * pause/resume support, and automatic chapter-completion callbacks.
+ *
+ * Surfaces real diagnostic errors cleanly instead of silently downgrading to device speech.
  */
 class GeminiTtsNarrator {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var playbackJob: Job? = null
+
     @Volatile
     private var activeTrack: AudioTrack? = null
+
+    @Volatile
+    private var pausedFlag: Boolean = false
+
+    private var savedParagraphs: List<String> = emptyList()
+    private var savedVoice: GeminiVoicePreset = GeminiVoicePreset.ENZO
+    private var savedOnChapterComplete: (() -> Unit)? = null
 
     private val _state = MutableStateFlow(GeminiTtsState())
     val state: StateFlow<GeminiTtsState> = _state.asStateFlow()
@@ -123,117 +158,255 @@ class GeminiTtsNarrator {
         paragraphs: List<String>,
         startIndex: Int,
         voicePreset: GeminiVoicePreset,
-        onFallbackToDevice: (Int) -> Unit,
+        onChapterCompleted: () -> Unit = {},
     ) {
-        stop()
-        if (paragraphs.isEmpty() || !voicePreset.isAiStudioVoice) {
-            onFallbackToDevice(startIndex)
+        stopInternal(clearError = true)
+        if (paragraphs.isEmpty() || !voicePreset.isAiStudioVoice) return
+
+        val safeStart = startIndex.coerceIn(0, paragraphs.lastIndex)
+        savedParagraphs = paragraphs
+        savedVoice = voicePreset
+        savedOnChapterComplete = onChapterCompleted
+        pausedFlag = false
+
+        // Flatten chapter into safe paragraph-mapped chunks (splitting overly long paragraphs on danda)
+        val queue = buildList {
+            for (pIdx in safeStart until paragraphs.size) {
+                val raw = paragraphs[pIdx].trim()
+                if (raw.isEmpty()) continue
+                splitLongParagraph(raw).forEach { chunk ->
+                    add(pIdx to chunk)
+                }
+            }
+        }
+        if (queue.isEmpty()) {
+            onChapterCompleted()
             return
         }
 
-        val safeStart = startIndex.coerceIn(0, paragraphs.lastIndex)
         playbackJob = scope.launch {
             _state.value = GeminiTtsState(
                 isLoading = true,
                 isSpeaking = false,
-                speakingParagraphIndex = safeStart,
+                isPaused = false,
+                speakingParagraphIndex = queue.first().first,
                 activeVoice = voicePreset,
             )
 
             try {
-                for (idx in safeStart until paragraphs.size) {
-                    val text = paragraphs[idx].trim()
-                    if (text.isEmpty()) continue
+                // Start synthesizing the first chunk immediately
+                var nextAudioDeferred = async(Dispatchers.IO) {
+                    synthesizeWithFailover(queue[0].second, voicePreset)
+                }
+
+                for (i in queue.indices) {
+                    val (paraIdx, _) = queue[i]
+
+                    while (pausedFlag) {
+                        delay(120L)
+                    }
+                    currentCoroutineContext().ensureActive()
 
                     _state.value = _state.value.copy(
-                        isLoading = true,
-                        speakingParagraphIndex = idx,
+                        isLoading = !nextAudioDeferred.isCompleted,
+                        speakingParagraphIndex = paraIdx,
                         error = null,
                     )
 
-                    val audioBytes = synthesizeWithVoiceFallback(text, voicePreset)
-                    if (audioBytes == null || audioBytes.isEmpty()) {
-                        error("অডিও তৈরি করা যায়নি।")
+                    val synthResult = nextAudioDeferred.await()
+
+                    // Prefetch the next chunk in parallel while this one plays!
+                    nextAudioDeferred = if (i + 1 < queue.size) {
+                        val upcomingText = queue[i + 1].second
+                        async(Dispatchers.IO) {
+                            synthesizeWithFailover(upcomingText, voicePreset)
+                        }
+                    } else {
+                        async(Dispatchers.IO) { SynthResult(ByteArray(0), "", "") }
                     }
 
                     _state.value = _state.value.copy(
                         isLoading = false,
                         isSpeaking = true,
-                        speakingParagraphIndex = idx,
+                        isPaused = pausedFlag,
+                        speakingParagraphIndex = paraIdx,
+                        activeModelUsed = synthResult.modelUsed,
+                        activeVoiceNameUsed = synthResult.voiceUsed,
                     )
 
-                    playAudioBytes(audioBytes)
+                    playAudioBytes(synthResult.audioBytes)
                 }
 
-                _state.value = GeminiTtsState(activeVoice = voicePreset)
+                _state.value = GeminiTtsState(
+                    activeVoice = voicePreset,
+                    activeModelUsed = _state.value.activeModelUsed,
+                    activeVoiceNameUsed = _state.value.activeVoiceNameUsed,
+                )
+                onChapterCompleted()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Gemini TTS failed; falling back to device TTS", e)
-                val failedIdx = _state.value.speakingParagraphIndex.coerceAtLeast(safeStart)
-                _state.value = GeminiTtsState(
-                    activeVoice = voicePreset,
-                    usingFallback = true,
-                    error = "AI স্টুডিও কণ্ঠ সংযুক্ত হয়নি — ফোনের বাংলা কণ্ঠ ব্যবহার করা হচ্ছে।",
+                Log.e(TAG, "Gemini AI Studio TTS failed", e)
+                val friendlyError = formatFriendlyError(e)
+                _state.value = _state.value.copy(
+                    isLoading = false,
+                    isSpeaking = false,
+                    isPaused = false,
+                    error = friendlyError,
                 )
-                onFallbackToDevice(failedIdx)
             }
         }
     }
 
-    private suspend fun synthesizeWithVoiceFallback(
-        text: String,
+    fun pause() {
+        if (!_state.value.isSpeaking && !_state.value.isLoading) return
+        pausedFlag = true
+        runCatching { activeTrack?.pause() }
+        _state.value = _state.value.copy(isPaused = true)
+    }
+
+    fun resume() {
+        if (!_state.value.isPaused) return
+        pausedFlag = false
+        val track = activeTrack
+        if (track != null && runCatching { track.play() }.isSuccess) {
+            _state.value = _state.value.copy(isPaused = false)
+        } else {
+            // If track had already ended while paused, resume from current paragraph
+            val idx = _state.value.speakingParagraphIndex.coerceAtLeast(0)
+            val callback = savedOnChapterComplete ?: {}
+            speakParagraphs(savedParagraphs, idx, savedVoice, callback)
+        }
+    }
+
+    fun clearError() {
+        _state.value = _state.value.copy(error = null)
+    }
+
+    private data class SynthResult(
+        val audioBytes: ByteArray,
+        val modelUsed: String,
+        val voiceUsed: String,
+    )
+
+    private suspend fun synthesizeWithFailover(
+        bengaliText: String,
         preset: GeminiVoicePreset,
-    ): ByteArray? = withContext(Dispatchers.IO) {
-        val prompt = buildNarrationPrompt(text, preset)
-        try {
-            synthesizeOnce(prompt, preset.apiVoiceName)
-        } catch (firstErr: Exception) {
-            if (preset.fallbackApiVoice.isNotBlank() && preset.fallbackApiVoice != preset.apiVoiceName) {
-                Log.w(TAG, "Voice ${preset.apiVoiceName} unavailable, trying ${preset.fallbackApiVoice}", firstErr)
-                synthesizeOnce(prompt, preset.fallbackApiVoice)
+    ): SynthResult = withContext(Dispatchers.IO) {
+        var lastError: Exception? = null
+
+        for (modelName in TTS_MODELS_EXTENDED) {
+            // Legacy 3.1-flash-tts-preview only supports core 30 voices, not extended "Enzo"
+            val primaryVoice = if (modelName == "gemini-3.1-flash-tts-preview" && preset.apiVoiceName == "Enzo") {
+                preset.fallbackApiVoice
             } else {
-                throw firstErr
+                preset.apiVoiceName
+            }
+            val voiceCandidates = listOf(primaryVoice, preset.fallbackApiVoice).distinct().filter { it.isNotBlank() }
+
+            for (voiceName in voiceCandidates) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val bytes = synthesizeOnce(
+                        modelName = modelName,
+                        transcript = bengaliText,
+                        voiceName = voiceName,
+                    )
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        return@withContext SynthResult(bytes, modelName, voiceName)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    val msg = e.message.orEmpty().lowercase()
+                    Log.w(TAG, "TTS attempt failed (model=$modelName, voice=$voiceName): ${e.message}")
+                    // Immediately abort on App Check / auth 403 — switching models won't fix auth!
+                    if ("app check" in msg || "403" in msg || "permission" in msg) {
+                        throw e
+                    }
+                    // Continue trying fallback voice or next TTS model on 404/unsupported-voice/429/503/timeout
+                    val shouldContinue = e is RequestTimeoutException ||
+                        e is QuotaExceededException ||
+                        e is ServerException ||
+                        "not found" in msg ||
+                        "voice" in msg ||
+                        "400" in msg ||
+                        "404" in msg ||
+                        "429" in msg ||
+                        "503" in msg
+                    if (!shouldContinue) throw e
+                }
             }
         }
+        throw lastError ?: IllegalStateException("স্টুডিও অডিও তৈরি করা যায়নি।")
     }
 
     @OptIn(PublicPreviewAPI::class)
-    private suspend fun synthesizeOnce(prompt: String, voiceName: String): ByteArray? {
+    private suspend fun synthesizeOnce(
+        modelName: String,
+        transcript: String,
+        voiceName: String,
+    ): ByteArray? {
+        // Pure transcript text (no spoken English instruction prefixes!)
         val config = generationConfig {
             responseModalities = listOf(ResponseModality.AUDIO)
             speechConfig = SpeechConfig(voice = Voice(voiceName))
         }
-        val model = Firebase.ai.generativeModel(
-            modelName = GEMINI_TTS_MODEL,
+        val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+            modelName = modelName,
             generationConfig = config,
         )
-        val response = withTimeout(25_000L) {
-            model.generateContent(prompt)
+        val response = withTimeout(28_000L) {
+            model.generateContent(transcript)
         }
-        val part = response.candidates.firstOrNull()
+        return response.candidates.firstOrNull()
             ?.content
             ?.parts
             ?.filterIsInstance<InlineDataPart>()
             ?.firstOrNull()
-        return part?.inlineData
+            ?.inlineData
     }
 
-    private fun buildNarrationPrompt(text: String, preset: GeminiVoicePreset): String {
-        val styleHint = when (preset) {
-            GeminiVoicePreset.ENZO -> "Read aloud naturally in clear, warm Bengali like a studio audiobook narrator with balanced medium pitch and gentle pauses at danda (।)."
-            GeminiVoicePreset.FINN_STYLE -> "Read aloud naturally in friendly, expressive, youthful Bengali with light natural warmth and smooth storytelling pacing."
-            GeminiVoicePreset.CHARON -> "Read aloud calmly in refined, poised Bengali suitable for classic literature with measured pauses."
-            GeminiVoicePreset.FENRIR -> "Read aloud warmly and clearly in engaging Bengali storytelling tone without sounding robotic or overly deep."
-            GeminiVoicePreset.AOEDE -> "Read aloud softly and emotionally in graceful Bengali suitable for romantic literary prose."
-            GeminiVoicePreset.KORE -> "Read aloud clearly and soothingly in pleasant, balanced Bengali for comfortable long listening."
-            GeminiVoicePreset.DEVICE_OFFLINE -> ""
+    private fun splitLongParagraph(text: String): List<String> {
+        if (text.length <= MAX_CHUNK_CHARS) return listOf(text)
+        val sentences = text.split(Regex("(?<=[।?!])\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (sentences.isEmpty()) return listOf(text)
+
+        val chunks = mutableListOf<String>()
+        val buf = StringBuilder()
+        for (s in sentences) {
+            if (buf.isNotEmpty() && buf.length + s.length + 1 > MAX_CHUNK_CHARS) {
+                chunks.add(buf.toString().trim())
+                buf.clear()
+            }
+            if (buf.isNotEmpty()) buf.append(' ')
+            buf.append(s)
         }
-        return "$styleHint\n\n$text"
+        if (buf.isNotEmpty()) chunks.add(buf.toString().trim())
+        return chunks
+    }
+
+    private fun formatFriendlyError(e: Exception): String {
+        val raw = e.message.orEmpty().trim()
+        val lower = raw.lowercase()
+        return when {
+            "app check" in lower || "403" in lower ->
+                "AI স্টুডিও যাচাইকরণ ব্যর্থ (App Check 403)। নিচ থেকে পুনরায় চেষ্টা করুন বা অফলাইন কণ্ঠ ব্যবহার করুন।"
+            "429" in lower || "quota" in lower || "resource" in lower ->
+                "AI স্টুডিও কণ্ঠের দৈনিক সীমা সাময়িকভাবে পূর্ণ (429)। কিছুক্ষণ পর চেষ্টা করুন বা অফলাইন কণ্ঠ চালু করুন।"
+            "unable to resolve host" in lower || "network" in lower || "connect" in lower || "timeout" in lower ->
+                "ইন্টারনেট সংযোগে সমস্যা হয়েছে। সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।"
+            raw.isNotBlank() ->
+                "AI স্টুডিও কণ্ঠ চালু হয়নি: ${raw.take(120)}"
+            else ->
+                "AI স্টুডিও কণ্ঠ সংযুক্ত করা যায়নি।"
+        }
     }
 
     private suspend fun playAudioBytes(rawBytes: ByteArray) = withContext(Dispatchers.IO) {
-        // Parse WAV header if present; otherwise treat as 24kHz 16-bit mono PCM
         val (pcmBytes, sampleRate) = extractPcm(rawBytes)
         if (pcmBytes.isEmpty()) return@withContext
 
@@ -263,15 +436,21 @@ class GeminiTtsNarrator {
 
         activeTrack = track
         try {
-            track.play()
+            if (!pausedFlag) track.play()
             var offset = 0
             val chunkSize = 4096
             while (offset < pcmBytes.size && activeTrack === track) {
+                currentCoroutineContext().ensureActive()
+                if (pausedFlag) {
+                    delay(100L)
+                    continue
+                }
                 val len = minOf(chunkSize, pcmBytes.size - offset)
-                track.write(pcmBytes, offset, len)
-                offset += len
+                val written = track.write(pcmBytes, offset, len)
+                if (written <= 0) break
+                offset += written
             }
-            track.stop()
+            if (!pausedFlag) runCatching { track.stop() }
         } finally {
             runCatching { track.release() }
             if (activeTrack === track) activeTrack = null
@@ -291,7 +470,7 @@ class GeminiTtsNarrator {
             ((data[26].toInt() and 0xFF) shl 16) or
             ((data[27].toInt() and 0xFF) shl 24)
         val validRate = if (sr in 8000..48000) sr else DEFAULT_SAMPLE_RATE
-        // Scan for "data" subchunk
+
         var idx = 12
         while (idx + 8 < data.size) {
             val isDataChunk = data[idx] == 'd'.code.toByte() &&
@@ -313,7 +492,10 @@ class GeminiTtsNarrator {
         return data.copyOfRange(44, data.size) to validRate
     }
 
-    fun stop() {
+    fun stop() = stopInternal(clearError = true)
+
+    private fun stopInternal(clearError: Boolean) {
+        pausedFlag = false
         playbackJob?.cancel()
         playbackJob = null
         val track = activeTrack
@@ -327,12 +509,14 @@ class GeminiTtsNarrator {
         _state.value = _state.value.copy(
             isLoading = false,
             isSpeaking = false,
+            isPaused = false,
             speakingParagraphIndex = -1,
+            error = if (clearError) null else _state.value.error,
         )
     }
 
     fun release() {
-        stop()
+        stopInternal(clearError = true)
         scope.cancel()
     }
 }

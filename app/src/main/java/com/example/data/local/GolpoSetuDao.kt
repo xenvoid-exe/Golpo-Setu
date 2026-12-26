@@ -44,6 +44,9 @@ interface GolpoSetuDao {
     @Query("UPDATE chapters SET isLocked = 0 WHERE id = :chapterId")
     suspend fun unlockChapter(chapterId: Int)
 
+    @Query("SELECT COUNT(*) FROM chapters WHERE novelId = :novelId")
+    suspend fun countChaptersForNovel(novelId: Int): Int
+
     @Query("DELETE FROM chapters WHERE novelId = :novelId")
     suspend fun deleteChaptersForNovel(novelId: Int)
 

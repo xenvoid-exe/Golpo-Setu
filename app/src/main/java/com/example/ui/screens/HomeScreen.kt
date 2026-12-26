@@ -117,6 +117,15 @@ fun HomeScreen(
         state.novels.filter { it.hasNewChapter }
     }
 
+    val anchorNovel = state.resumeNovel ?: state.novels.firstOrNull { it.id in listOf(108, 101, 105) }
+    val becauseYouRead = remember(state.novels, anchorNovel?.id) {
+        if (anchorNovel == null) emptyList()
+        else state.novels
+            .filter { it.id != anchorNovel.id && (it.categoryId == anchorNovel.categoryId || it.moodId == anchorNovel.moodId) }
+            .sortedByDescending { (if (it.categoryId == anchorNovel.categoryId) 100000 else 0) + it.readsCount }
+            .take(8)
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -504,6 +513,31 @@ fun HomeScreen(
                             NovelShelfCard(
                                 novel = novel,
                                 authorName = state.authorsById[novel.authorId]?.nameBn.orEmpty(),
+                                onClick = {
+                                    sfx?.play(SfxType.PAGE_TURN)
+                                    onNovelClick(novel.id)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Personalized Shelf: Because you read X
+        if (anchorNovel != null && becauseYouRead.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(title = "‘${anchorNovel.titleBn}’ পছন্দের ভিত্তিতে")
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        items(becauseYouRead, key = { "byr_${it.id}" }) { novel ->
+                            NovelShelfCard(
+                                novel = novel,
+                                authorName = state.authorsById[novel.authorId]?.nameBn.orEmpty(),
+                                badgeText = if (novel.authorId in 101..106) "মূল বই" else null,
                                 onClick = {
                                     sfx?.play(SfxType.PAGE_TURN)
                                     onNovelClick(novel.id)

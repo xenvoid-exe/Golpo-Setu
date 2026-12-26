@@ -8,5 +8,5 @@ import com.example.data.repository.GolpoSetuRepository
 class GolpoSetuApplication : Application() {
     val database: GolpoSetuDatabase by lazy { GolpoSetuDatabase.getInstance(this) }
     val preferences: ReaderPreferences by lazy { ReaderPreferences(this) }
-    val repository: GolpoSetuRepository by lazy { GolpoSetuRepository(database.dao(), preferences) }
+    val repository: GolpoSetuRepository by lazy { GolpoSetuRepository(database.dao(), preferences, this) }
 }

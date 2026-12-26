@@ -790,30 +790,12 @@ object SeedData {
     val initialProgress: List<ReadingProgressEntity> = listOf(
         ReadingProgressEntity(
             novelId = 1,
-            chapterId = 102,
-            chapterNumber = 2,
-            scrollIndex = 1,
-            percentComplete = 0.42f,
+            chapterId = 101,
+            chapterNumber = 1,
+            scrollIndex = 0,
+            percentComplete = 0.08f,
             isChapterCompleted = false,
             updatedAt = System.currentTimeMillis() - 1000L * 60 * 15,
-        ),
-        ReadingProgressEntity(
-            novelId = 2,
-            chapterId = 204,
-            chapterNumber = 4,
-            scrollIndex = 0,
-            percentComplete = 1.0f,
-            isChapterCompleted = true,
-            updatedAt = System.currentTimeMillis() - 1000L * 60 * 60 * 24,
-        ),
-        ReadingProgressEntity(
-            novelId = 5,
-            chapterId = 502,
-            chapterNumber = 2,
-            scrollIndex = 0,
-            percentComplete = 0.66f,
-            isChapterCompleted = false,
-            updatedAt = System.currentTimeMillis() - 1000L * 60 * 60 * 8,
         ),
     )
 

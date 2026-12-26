@@ -56,9 +56,13 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MonetizationOn
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.SentimentVerySatisfied
 import androidx.compose.material.icons.rounded.SettingsVoice
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -87,6 +91,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -192,7 +197,7 @@ fun ReaderScreen(
     var showVoiceSheet by remember { mutableStateOf(false) }
     var selectedParagraphForHighlight by remember { mutableStateOf<Pair<Int, String>?>(null) }
 
-    // Gemini AI Studio Narrator (Enzo, Finn-style Puck, Charon, Fenrir, Aoede, Kore) + offline Android TTS fallback
+    // Gemini AI Studio Narrator (Enzo, Finn-style Puck, Charon, Fenrir, Aoede, Kore, Zephyr) + offline Android TTS
     val geminiNarrator = remember { GeminiTtsNarrator() }
     val geminiState by geminiNarrator.state.collectAsStateWithLifecycle()
 
@@ -209,42 +214,92 @@ fun ReaderScreen(
     val activeVoicePreset = remember(settings.ttsVoiceId) {
         GeminiVoicePreset.fromId(settings.ttsVoiceId)
     }
-    val isAnySpeaking = geminiState.isSpeaking || geminiState.isLoading || ttsState.isSpeaking
+
+    var autoAdvanceEnabled by remember { mutableStateOf(false) }
+    var pendingAutoStartChapterId by remember { mutableStateOf<Int?>(null) }
+    var usingDeviceOfflineForSession by remember { mutableStateOf(false) }
+
+    val isUsingDevice = usingDeviceOfflineForSession || !activeVoicePreset.isAiStudioVoice
+    val isAnyLoading = geminiState.isLoading && !isUsingDevice
+    val isAnyPaused = if (isUsingDevice) ttsState.isPaused else geminiState.isPaused
+    val isAnySpeaking = if (isUsingDevice) ttsState.isSpeaking else (geminiState.isSpeaking || geminiState.isLoading)
+    val isAudioBarVisible = isAnySpeaking || isAnyPaused || geminiState.error != null
+
     val activeSpeakingIdx = when {
-        geminiState.isSpeaking || geminiState.isLoading -> geminiState.speakingParagraphIndex
-        ttsState.isSpeaking -> ttsState.speakingParagraphIndex
+        !isUsingDevice && (geminiState.isSpeaking || geminiState.isLoading) -> geminiState.speakingParagraphIndex
+        isUsingDevice && ttsState.isSpeaking -> ttsState.speakingParagraphIndex
         else -> -1
     }
 
     val stopAllNarration: () -> Unit = {
+        autoAdvanceEnabled = false
+        pendingAutoStartChapterId = null
+        usingDeviceOfflineForSession = false
         geminiNarrator.stop()
         ttsManager.stop()
     }
 
-    val startNarration: (Int) -> Unit = { startIdx ->
-        stopAllNarration()
-        if (activeVoicePreset.isAiStudioVoice) {
+    val currentChapters by rememberUpdatedState(chapters)
+    val currentChapterIdx by rememberUpdatedState(currentIndex)
+    val currentChapterObj by rememberUpdatedState(chapter)
+    val currentParagraphCount by rememberUpdatedState(paragraphs.size)
+    val currentAutoAdvance by rememberUpdatedState(autoAdvanceEnabled)
+
+    // Uses updated Compose state so sequential auto-advance across chapters never sees stale indices
+    val handleChapterCompleted: () -> Unit = {
+        val list = currentChapters
+        val idx = currentChapterIdx
+        val currChap = currentChapterObj
+        if (currentAutoAdvance && idx < list.lastIndex) {
+            val nextChap = list[idx + 1]
+            onSaveProgress(novel.id, currChap.id, currChap.chapterNumber, list.size, currentParagraphCount, true)
+            sfx?.play(SfxType.PAGE_TURN)
+            pendingAutoStartChapterId = nextChap.id
+            currentChapterId = nextChap.id
+        } else {
+            autoAdvanceEnabled = false
+            pendingAutoStartChapterId = null
+            if (idx >= list.lastIndex) {
+                sfx?.play(SfxType.CHIME)
+                Toast.makeText(context, "সম্পূর্ণ উপন্যাস পাঠ শেষ হয়েছে!", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val startNarration: (Int, Boolean) -> Unit = { startIdx, forceDeviceOffline ->
+        geminiNarrator.stop()
+        ttsManager.stop()
+        autoAdvanceEnabled = true
+        usingDeviceOfflineForSession = forceDeviceOffline
+        val useOffline = forceDeviceOffline || !activeVoicePreset.isAiStudioVoice
+        if (!useOffline) {
             geminiNarrator.speakParagraphs(
                 paragraphs = paragraphs,
                 startIndex = startIdx,
                 voicePreset = activeVoicePreset,
-                onFallbackToDevice = { fallbackIdx ->
-                    ttsManager.speakParagraphs(paragraphs, fallbackIdx)
-                },
+                onChapterCompleted = handleChapterCompleted,
             )
         } else {
-            ttsManager.speakParagraphs(paragraphs, startIdx)
+            ttsManager.speakParagraphs(
+                paragraphs = paragraphs,
+                startIndex = startIdx,
+                onChapterCompleted = handleChapterCompleted,
+            )
+        }
+    }
+
+    val togglePlayPause: () -> Unit = {
+        if (isAnyPaused) {
+            if (isUsingDevice) ttsManager.resume() else geminiNarrator.resume()
+        } else if (isAnySpeaking) {
+            if (isUsingDevice) ttsManager.pause() else geminiNarrator.pause()
+        } else {
+            startNarration(0, usingDeviceOfflineForSession)
         }
     }
 
     LaunchedEffect(settings.ttsRate, settings.ttsPitch, settings.ttsVoiceId) {
         ttsManager.updateSettings(settings.ttsRate, settings.ttsPitch, settings.ttsVoiceId)
-    }
-
-    LaunchedEffect(geminiState.error) {
-        geminiState.error?.let { msg ->
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-        }
     }
 
     DisposableEffect(geminiNarrator, ttsManager) {
@@ -254,8 +309,28 @@ fun ReaderScreen(
         }
     }
 
+    // Auto-start narration when seamlessly advancing to the next chapter; otherwise stop manual change
     LaunchedEffect(chapter.id) {
-        stopAllNarration()
+        if (pendingAutoStartChapterId == chapter.id) {
+            pendingAutoStartChapterId = null
+            val useOffline = usingDeviceOfflineForSession || !activeVoicePreset.isAiStudioVoice
+            if (!useOffline) {
+                geminiNarrator.speakParagraphs(
+                    paragraphs = paragraphs,
+                    startIndex = 0,
+                    voicePreset = activeVoicePreset,
+                    onChapterCompleted = handleChapterCompleted,
+                )
+            } else {
+                ttsManager.speakParagraphs(
+                    paragraphs = paragraphs,
+                    startIndex = 0,
+                    onChapterCompleted = handleChapterCompleted,
+                )
+            }
+        } else if (isAnySpeaking || isAnyPaused) {
+            stopAllNarration()
+        }
     }
 
     LaunchedEffect(chapter.id) {
@@ -665,15 +740,15 @@ fun ReaderScreen(
                         IconButton(
                             onClick = {
                                 sfx?.play(SfxType.TAP)
-                                if (isAnySpeaking) {
+                                if (isAnySpeaking || isAnyPaused) {
                                     stopAllNarration()
                                 } else {
-                                    startNarration(0)
+                                    startNarration(0, false)
                                 }
                             },
                             modifier = Modifier.testTag("reader_tts_button"),
                         ) {
-                            if (geminiState.isLoading) {
+                            if (isAnyLoading) {
                                 CircularProgressIndicator(
                                     color = mode.accent,
                                     strokeWidth = 2.dp,
@@ -715,9 +790,156 @@ fun ReaderScreen(
             }
         }
 
-        // Minimal Floating Bottom Capsule (no bulky full-width bar)
+        // Floating Audiobook Mini-Player (when listening continuously or displaying Studio TTS error)
         AnimatedVisibility(
-            visible = chromeVisible,
+            visible = isAudioBarVisible,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = navBarBottom + 14.dp, start = 14.dp, end = 14.dp),
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().widthIn(max = 560.dp),
+                shape = RoundedCornerShape(22.dp),
+                color = mode.surface.copy(alpha = 0.97f),
+                border = BorderStroke(1.5.dp, if (geminiState.error != null) MaterialTheme.colorScheme.error else mode.accent.copy(alpha = 0.55f)),
+                shadowElevation = 8.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val studioError = geminiState.error
+                    if (studioError != null && !isUsingDevice) {
+                        Text(
+                            text = studioError,
+                            style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    sfx?.play(SfxType.TAP)
+                                    startNarration(activeSpeakingIdx.coerceAtLeast(0), false)
+                                },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = mode.accent),
+                            ) {
+                                Text("আবার চেষ্টা করুন")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    sfx?.play(SfxType.TAP)
+                                    geminiNarrator.clearError()
+                                    startNarration(activeSpeakingIdx.coerceAtLeast(0), true)
+                                },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text("অফলাইন বাংলা কণ্ঠ", color = mode.textPrimary)
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (isAnyLoading) {
+                                CircularProgressIndicator(
+                                    color = mode.accent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Rounded.GraphicEq,
+                                    contentDescription = null,
+                                    tint = if (isAnyPaused) mode.textSecondary else mode.accent,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isUsingDevice) "অফলাইন বাংলা কণ্ঠ" else activeVoicePreset.labelBn,
+                                    style = MaterialTheme.typography.labelLarge.copy(color = mode.textPrimary, fontWeight = FontWeight.Bold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("অধ্যায় ${chapter.chapterNumber.toBanglaDigits()}/${chapters.size.toBanglaDigits()} • ")
+                                        append(
+                                            when {
+                                                isAnyLoading -> "স্টুডিও অডিও তৈরি হচ্ছে…"
+                                                isAnyPaused -> "বিরতিতে আছে"
+                                                else -> "ধারাবাহিকভাবে চলছে"
+                                            },
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(color = mode.textSecondary),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (currentIndex > 0) {
+                                        sfx?.play(SfxType.PAGE_TURN)
+                                        pendingAutoStartChapterId = chapters[currentIndex - 1].id
+                                        currentChapterId = chapters[currentIndex - 1].id
+                                    }
+                                },
+                                enabled = currentIndex > 0,
+                            ) {
+                                Icon(Icons.Rounded.SkipPrevious, contentDescription = "আগের অধ্যায়", tint = if (currentIndex > 0) mode.textPrimary else mode.textSecondary.copy(alpha = 0.35f))
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = mode.accent,
+                            ) {
+                                IconButton(
+                                    onClick = { sfx?.play(SfxType.TAP); togglePlayPause() },
+                                    modifier = Modifier.testTag("mini_player_play_pause"),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isAnyPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                        contentDescription = if (isAnyPaused) "চালান" else "বিরতি",
+                                        tint = Color.White,
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (currentIndex < chapters.lastIndex) {
+                                        sfx?.play(SfxType.PAGE_TURN)
+                                        pendingAutoStartChapterId = chapters[currentIndex + 1].id
+                                        currentChapterId = chapters[currentIndex + 1].id
+                                    }
+                                },
+                                enabled = currentIndex < chapters.lastIndex,
+                            ) {
+                                Icon(Icons.Rounded.SkipNext, contentDescription = "পরের অধ্যায়", tint = if (currentIndex < chapters.lastIndex) mode.textPrimary else mode.textSecondary.copy(alpha = 0.35f))
+                            }
+                            IconButton(
+                                onClick = { sfx?.play(SfxType.TAP); stopAllNarration() },
+                                modifier = Modifier.testTag("mini_player_stop"),
+                            ) {
+                                Icon(Icons.Rounded.Stop, contentDescription = "বন্ধ করুন", tint = mode.textPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Minimal Floating Bottom Capsule (shown when Audiobook Mini-Player is hidden)
+        AnimatedVisibility(
+            visible = chromeVisible && !isAudioBarVisible,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier
@@ -918,7 +1140,7 @@ fun ReaderScreen(
                     Button(
                         onClick = {
                             sfx?.play(SfxType.CHIME)
-                            if (isAnySpeaking) stopAllNarration() else startNarration(0)
+                            if (isAnySpeaking || isAnyPaused) stopAllNarration() else startNarration(0, false)
                             showVoiceSheet = false
                         },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
@@ -983,7 +1205,7 @@ fun ReaderScreen(
                     OutlinedButton(
                         onClick = {
                             sfx?.play(SfxType.TAP)
-                            startNarration(targetPara.first)
+                            startNarration(targetPara.first, false)
                             selectedParagraphForHighlight = null
                         },
                         modifier = Modifier.heightIn(min = 48.dp),
